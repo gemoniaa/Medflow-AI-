@@ -1,0 +1,109 @@
+name: VibeGuard Protect
+
+# Every push to the main branch: check, fix, build and test. Merges by itself only if you switched that on.
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: vibeguard-protect-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fix:
+    if: >-
+      github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+      && !contains(github.event.head_commit.message, '[vibeguard undo]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      branch: ${{ steps.fix.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: app, persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ vars.VIBEGUARD_REPO }}", path: tool, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - id: fix
+        env:
+          APP_DIR: ${{ vars.APP_DIR || '.' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          n=$(GH_TOKEN="$GITHUB_TOKEN" gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("vibeguard/"))] | length')
+          if [ "$n" != "0" ]; then echo "A VibeGuard fix is already waiting." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          node tool/auditor/src/index.js --target "app/$APP_DIR" --out "$RUNNER_TEMP/findings.json"
+          serious=$(node -p 'const s=require(process.env.RUNNER_TEMP+"/findings.json").summary; s.CRITICAL+s.HIGH')
+          if [ "$serious" = "0" ]; then echo "No serious problems." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          npm install --prefix tool/patcher --no-audit --no-fund
+          node tool/patcher/src/secure.js --dir app --app "$APP_DIR" --repo "$GITHUB_REPOSITORY" --pr
+
+  # Runs the app's own code: no secrets here and nothing can be written.
+  verify:
+    needs: fix
+    if: >-
+      always() && (needs.fix.outputs.branch != '' || (github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'vibeguard/') && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      before: ${{ steps.before.outputs.result }}
+      after: ${{ steps.after.outputs.result }}
+      sha: ${{ steps.sha.outputs.sha }}
+      branch: ${{ needs.fix.outputs.branch || github.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: before, ref: "${{ github.event.pull_request.base.sha || github.sha }}", persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: after, ref: "${{ needs.fix.outputs.branch || github.event.pull_request.head.sha }}", persist-credentials: false }
+      - id: sha
+        run: echo "sha=$(git -C after rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with: { repository: "${{ vars.VIBEGUARD_REPO }}", path: tool, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - id: before
+        run: node tool/patcher/src/build-check.js "before/${{ vars.APP_DIR || '.' }}"
+      - id: after
+        run: node tool/patcher/src/build-check.js "after/${{ vars.APP_DIR || '.' }}"
+
+  # Records the result and, only if every rule is met, merges. Runs none of the app's code.
+  report:
+    needs: verify
+    if: always() && needs.verify.outputs.sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ vars.VIBEGUARD_REPO }}", path: tool, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.verify.outputs.branch }}
+          SHA: ${{ needs.verify.outputs.sha }}
+          BEFORE: ${{ needs.verify.outputs.before }}
+          AFTER: ${{ needs.verify.outputs.after || 'none' }}
+          AUTO: ${{ vars.VIBEGUARD_AUTO_MERGE }}
+        run: |
+          state=error
+          if [ "$BEFORE" = pass ] && [ "$AFTER" = pass ]; then state=success; fi
+          if [ "$BEFORE" = pass ] && [ "$AFTER" = fail ]; then state=failure; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=$state -f context="VibeGuard build check" -f description="before: $BEFORE, after: $AFTER"
+          if [ "$state" != success ] || [ "$AUTO" != true ] || [ "$GITHUB_EVENT_NAME" != push ]; then exit 0; fi
+          files=$(gh pr diff "$BRANCH" --repo "$GITHUB_REPOSITORY" --name-only)
+          why=$(FILES="$files" node -e 'import(process.cwd()+"/tool/patcher/src/protect.js").then(m=>process.stdout.write(m.needsPerson(process.env.FILES.split("\n").filter(Boolean))))')
+          if [ -n "$why" ]; then gh pr comment "$BRANCH" --repo "$GITHUB_REPOSITORY" --body "Needs your OK: $why."; exit 0; fi
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$SHA"
