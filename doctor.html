@@ -1352,6 +1352,9 @@
     }
 
     function onLoginDeptChange() {
+      function escapeHtml(str) {
+        return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
       const dept = document.getElementById('loginDept').value;
       const sel = document.getElementById('loginDoctor');
       sel.innerHTML = '';
@@ -1398,7 +1401,7 @@
             <i class="fa-solid fa-stethoscope"></i>
           </div>
           <div class="item p-2.5 c-ink max-w-[85%] leading-relaxed">
-            Good shift, ${shortName(currentDoctor)}! I am your <strong>Clinical Copilot</strong>. Ask me for quick drug references, ECG guidelines, or triage protocols.
+            Good shift, ${escapeHtml(shortName(currentDoctor))}! I am your <strong>Clinical Copilot</strong>. Ask me for quick drug references, ECG guidelines, or triage protocols.
           </div>
         </div>
       `;
@@ -1409,8 +1412,8 @@
 
       document.getElementById('docHeaderName').innerText = doc.name;
       document.getElementById('signNoteName').innerText = doc.name;
-      document.getElementById('docHeaderRole').innerHTML = `${doc.role} &bull; SRM Prime, Ramapuram`;
-      document.getElementById('copilotSubtitle').innerText = `${shortName(doc)}'s On-Call Clinical Assistant`;
+      document.getElementById('docHeaderRole').innerHTML = `${escapeHtml(doc.role)} &bull; SRM Prime, Ramapuram`;
+      document.getElementById('copilotSubtitle').innerText = `${escapeHtml(shortName(doc))}'s On-Call Clinical Assistant`;
       resetCopilot();
 
       // this doctor's own shift directive card
